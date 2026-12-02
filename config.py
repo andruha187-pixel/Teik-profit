@@ -107,6 +107,11 @@ class Settings:
     LATE15_MAX_PRICE: float = _get_float("LATE15_MAX_PRICE", 0.97)
     LATE15_MIN_DIST_PCT: float = _get_float("LATE15_MIN_DIST_PCT", 0.10)
     LATE15_MIN_ATR: float = _get_float("LATE15_MIN_ATR", 2.0)
+    # 🌪 Резкий рынок 15m — не ставить (0 — выключено): ATR сейчас ≥ LATE15_HOT_ATR_X × ATR 15 минут назад или цена
+    # за 10 минут уже ушла в сторону ставки на ≥ LATE15_HOT_MOVE_PCT %. По архиву 15m: ATR ×2 убирает ~12% ставок
+    # (в т.ч. проигрыш 02.12 после взрыва волатильности); порог 5m (×1.7 или 0.45%) на 15m режет 38% и в минус.
+    LATE15_HOT_ATR_X: float = _get_float("LATE15_HOT_ATR_X", 2.0)
+    LATE15_HOT_MOVE_PCT: float = _get_float("LATE15_HOT_MOVE_PCT", 0.0)
     # Сумма входа 15m — одна для теста и реальной ставки (не меньше 5 акций): фиксированная, USDC, или, если
     # LATE15_STAKE_PCT > 0, — % от банка (свободный баланс кошелька, не читается — банк вручную из ⚙️; банк
     # неизвестен — фиксированная). И кнопкой 💵 в ⏱ 15m: «30» — $30, «5%» — 5% банка.
