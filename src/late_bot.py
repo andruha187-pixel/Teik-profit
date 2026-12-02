@@ -92,6 +92,7 @@ LIVE_MAX_ERRORS = 3            # непонятных ошибок подряд 
 ERROR_NOTE_EVERY_SEC = 3600    # об одной и той же ошибке ордера — не чаще раза в час
 BANK_REFRESH_SEC = 60          # баланс кошелька (для ставок в % банка) — раз в минуту
 MIN_TRADE_USDC = 1.0
+TRIM_TOL_USDC = 1.0            # недобор до $1 — это сумма, урезанная под точность биржи (polymarket_client.buy_amount)
 
 ADDON_MIN_LEFT_SEC = 10.0      # ➕ докупка — пока до конца окна не меньше 10 с
 ADDON_LIVE_WAIT_SEC = 10.0     # реальная докупка не исполнилась (цену перебили) — ждём возврата к уровню до 10 с…
@@ -1101,7 +1102,8 @@ async def _live_buy(token: str, cap: float, usdc: float):
     status = str(polymarket_client.response_field(resp, "status") or "matched")
     amounts = polymarket_client.filled_amounts(resp)
     if amounts is None or status.lower() == "delayed" or (amounts[0] <= 0 and status.lower() == "matched"):
-        spent, shares = usdc, usdc / cap
+        sent = polymarket_client.buy_amount(usdc, cap) or usdc   # сумму под точность биржи урезали на центы
+        spent, shares = sent, sent / cap
     else:
         spent, shares = amounts
     if spent <= 0:
@@ -1203,11 +1205,13 @@ async def _enter_live(w: Win, info: dict, base: dict, cap: float, usdc: float, n
             shares += got_shares
             if oid:
                 oids.append(oid)
-            if got >= left - 0.01:
-                break                                    # исполнилось на всю сумму
-            last = f"частично: ${spent:.2f} из ${target:.2f}"
+            rest = round(left - got, 2)
+            if rest > TRIM_TOL_USDC:
+                last = f"частично: ${spent:.2f} из ${target:.2f}"
+            if rest < min_amt:
+                break                                    # на всю сумму (до центов округления) — или остаток меньше ордера
         await asyncio.sleep(LIVE_RETRY_SEC)
-    note = f"ордеров {orders}" + (f"; {last}" if last and spent < target - 0.01 else "")
+    note = f"ордеров {orders}" + (f"; {last}" if last and spent < target - TRIM_TOL_USDC else "")
     if spent <= 0:
         storage.trade_log(**base, price=None, size_usdc=0.0, shares=0.0, fee_usdc=0.0, dry_run=0,
                           status="SKIP_NOFILL", note=note[:300])
@@ -1383,11 +1387,13 @@ async def _addon_live_run(w: Win, base: dict, lv: float, now: float, t_spawn: fl
             shares += got_shares
             if oid:
                 oids.append(oid)
-            if got >= left - 0.01:
-                break                                     # на всю сумму
-            last = f"частично: ${spent:.2f} из ${target:.2f}"
+            rest = round(left - got, 2)
+            if rest > TRIM_TOL_USDC:
+                last = f"частично: ${spent:.2f} из ${target:.2f}"
+            if rest < min_amt:
+                break                                     # на всю сумму (до центов округления) — или остаток меньше ордера
         await asyncio.sleep(LIVE_RETRY_SEC)
-    note = f"ордеров {orders}" + (f"; {last}" if last and spent < target - 0.01 else "")
+    note = f"ордеров {orders}" + (f"; {last}" if last and spent < target - TRIM_TOL_USDC else "")
     if spent <= 0:
         storage.addon_log(**base, price=None, size_usdc=0.0, shares=0.0, fee_usdc=0.0, dry_run=0,
                           status="SKIP_NOFILL", note=note[:300])

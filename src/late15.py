@@ -227,7 +227,59 @@ def levels_text(levels: list[float] | None = None) -> str:
 def rule_tag() -> str:
     hi, lo = window()
     pl, ph = price_range()
-    return f"15m|{hi}-{lo}s|{pl:.2f}-{ph:.2f}|d{min_dist():g}%|atr{min_atr():g}"
+    tag = f"15m|{hi}-{lo}s|{pl:.2f}-{ph:.2f}|d{min_dist():g}%|atr{min_atr():g}"
+    if hot_on():
+        tag += f"|hot{hot_atr_x():g}/{hot_move_pct():g}"
+    return tag
+
+
+# --- 🌪 резкий рынок 15m: как у 5m, но считаем от момента входа (вход — за ~8 мин до конца окна) ---
+HOT_ATR_BACK_SEC = 900         # «ATR 15 минут назад»
+HOT_MOVE_BACK_SEC = 600        # «ход за 10 минут»
+_HOT_KEY = "резкий рынок"      # причина «окна без ставки» — одной строкой, без чисел
+
+
+def hot_atr_x() -> float:
+    return float(runtime_state.get("late15_hot_atr_x") or 0.0)
+
+
+def hot_move_pct() -> float:
+    return float(runtime_state.get("late15_hot_move_pct") or 0.0)
+
+
+def hot_on() -> bool:
+    return hot_atr_x() > 0 or hot_move_pct() > 0
+
+
+def hot_text() -> str:
+    """«не ставит, если ATR вырос ×≥2 за 15 мин» / «выключен»."""
+    parts = []
+    if hot_atr_x() > 0:
+        parts.append(f"ATR вырос ×≥{hot_atr_x():g} за 15 мин")
+    if hot_move_pct() > 0:
+        parts.append(f"за 10 мин уже ≥{hot_move_pct():g}% в сторону ставки")
+    return ("не ставит, если " + " или ".join(parts)) if parts else "выключен"
+
+
+def hot_why(asset: str, now: float, price: float, side: str, atr: float | None) -> str | None:
+    """Причина не ставить на резком рынке или None. Нет истории (бот только что запущен) — не мешаем."""
+    x = hot_atr_x()
+    if x > 0 and atr:
+        a0 = atr_feed.get_at(asset, now - HOT_ATR_BACK_SEC)
+        if a0 and atr / a0 >= x - 1e-9:
+            return f"{_HOT_KEY}: ATR ×{atr / a0:.1f} за 15 мин"
+    m = hot_move_pct()
+    if m > 0:
+        p0 = chainlink_feed.price_at(asset, now - HOT_MOVE_BACK_SEC)
+        if p0:
+            mv = (price - p0) / p0 * 100 * (1 if side == "UP" else -1)
+            if mv >= m - 1e-12:
+                return f"{_HOT_KEY}: за 10 мин уже {mv:.2f}% в сторону ставки"
+    return None
+
+
+def _why_key(why: str) -> str:
+    return _HOT_KEY if why.startswith(_HOT_KEY) else why
 
 
 def window_phrase() -> str:
@@ -239,7 +291,8 @@ def rule_short() -> str:
     """«за 8:00–8:30 до конца, цена 0.96–0.97, до страйка ≥0.1% и ≥2 ATR»."""
     pl, ph = price_range()
     atr = f" и ≥{min_atr():g} ATR" if min_atr() > 0 else " (без ATR)"
-    return f"{window_phrase()}, цена {pl:.2f}–{ph:.2f}, до страйка ≥{min_dist():g}%{atr}"
+    hot = f"; 🌪 {hot_text()}" if hot_on() else ""
+    return f"{window_phrase()}, цена {pl:.2f}–{ph:.2f}, до страйка ≥{min_dist():g}%{atr}{hot}"
 
 
 def addon_short() -> str:
@@ -310,7 +363,22 @@ def _activate(w: Win) -> Win:
     _supported.add(w.asset)
     _fails[w.asset] = 0
     _stats["windows"] += 1
+    if on() and live_on():
+        _prewarm(w)
     return w
+
+
+def _prewarm(w: Win) -> None:
+    """Прогрев рынка в SDK в начале окна (как у 5m): данные рынка (шаг цены, комиссия) он запросит сейчас, а не
+    в момент входа — ордер уходит на запрос быстрее."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:                                  # нет запущенного цикла (тесты) — не нужно
+        return
+    from src import polymarket_client
+    warm = getattr(polymarket_client, "prewarm_market", None)
+    if warm is not None:
+        _spawn(warm([w.up, w.down]))
 
 
 def _maybe_open(asset: str, start: int, now: float) -> None:
@@ -562,7 +630,10 @@ def evaluate(w: Win, now: float) -> tuple[bool, dict]:
     elif min_atr() > 0 and datr < min_atr() - 1e-9:
         info["why"] = f"меньше {min_atr():g} ATR от страйка"
     else:
-        return True, info
+        hot = hot_why(w.asset, now, price, side, atr)
+        if hot is None:
+            return True, info
+        info["why"] = hot
     return False, info
 
 
@@ -608,7 +679,7 @@ def maybe_trade(now: float | None = None) -> int:
         if t_left < lo_t - 1e-9:
             w.decided = True
             if w.why:
-                _why[asset][w.why] += 1
+                _why[asset][_why_key(w.why)] += 1
             continue
         if not w.checked:
             w.checked = True
@@ -681,7 +752,7 @@ async def _enter_live(w: Win, info: dict, base: dict, cap: float, usdc: float, n
             last = f"ошибка: {exc}"[:200]
             errors += 1
             if polymarket_client.is_fatal_error(exc) or errors >= lb.LIVE_MAX_ERRORS:
-                await lb._notify_error(w.asset, exc)
+                await lb._notify_error(w.asset, RuntimeError(f"15m: {exc}"))
                 break
             await asyncio.sleep(lb.LIVE_RETRY_SEC)
             continue
@@ -696,11 +767,13 @@ async def _enter_live(w: Win, info: dict, base: dict, cap: float, usdc: float, n
             shares += got_shares
             if oid:
                 oids.append(oid)
-            if got >= left - 0.01:
-                break
-            last = f"частично: ${spent:.2f} из ${target:.2f}"
+            rest = round(left - got, 2)
+            if rest > lb.TRIM_TOL_USDC:
+                last = f"частично: ${spent:.2f} из ${target:.2f}"
+            if rest < min_amt:
+                break                    # на всю сумму (до центов округления) — или остаток меньше ордера
         await asyncio.sleep(lb.LIVE_RETRY_SEC)
-    note = f"ордеров {orders}" + (f"; {last}" if last and spent < target - 0.01 else "")
+    note = f"ордеров {orders}" + (f"; {last}" if last and spent < target - lb.TRIM_TOL_USDC else "")
     if spent <= 0:
         _live_note.update(why=last or "не исполнилась", ts=now)
         storage.t15_log(**base, price=None, size_usdc=0.0, shares=0.0, fee_usdc=0.0, dry_run=0,
@@ -849,7 +922,7 @@ async def _addon_live_run(w: Win, base: dict, lv: float, now: float, t_spawn: fl
             last = f"ошибка: {exc}"[:200]
             errors += 1
             if polymarket_client.is_fatal_error(exc) or errors >= lb.LIVE_MAX_ERRORS:
-                await lb._notify_error(w.asset, exc)
+                await lb._notify_error(w.asset, RuntimeError(f"15m: {exc}"))
                 break
             await asyncio.sleep(lb.LIVE_RETRY_SEC)
             continue
@@ -864,11 +937,13 @@ async def _addon_live_run(w: Win, base: dict, lv: float, now: float, t_spawn: fl
             shares += got_shares
             if oid:
                 oids.append(oid)
-            if got >= left - 0.01:
-                break
-            last = f"частично: ${spent:.2f} из ${target:.2f}"
+            rest = round(left - got, 2)
+            if rest > lb.TRIM_TOL_USDC:
+                last = f"частично: ${spent:.2f} из ${target:.2f}"
+            if rest < min_amt:
+                break                    # на всю сумму (до центов округления) — или остаток меньше ордера
         await asyncio.sleep(lb.LIVE_RETRY_SEC)
-    note = f"ордеров {orders}" + (f"; {last}" if last and spent < target - 0.01 else "")
+    note = f"ордеров {orders}" + (f"; {last}" if last and spent < target - lb.TRIM_TOL_USDC else "")
     if spent <= 0:
         storage.a15_log(**base, price=None, size_usdc=0.0, shares=0.0, fee_usdc=0.0, dry_run=0,
                         status="SKIP_NOFILL", note=note[:300])

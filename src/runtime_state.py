@@ -293,6 +293,9 @@ _DEFAULTS = {
     # сумма на уровень докупки 15m: "usd" — late15_addon_usd, "pct" — late15_addon_pct % от банка
     "late15_addon_mode": "pct" if settings.LATE15_ADDON_PCT > 0 else "usd",
     "late15_addon_pct": _pct(settings.LATE15_ADDON_PCT if settings.LATE15_ADDON_PCT > 0 else 0.5),
+    # 🌪 резкий рынок 15m: ATR × за 15 мин и ход за 10 мин, % — от момента входа (0 — выключено)
+    "late15_hot_atr_x": _hotx(settings.LATE15_HOT_ATR_X),
+    "late15_hot_move_pct": _hotm(settings.LATE15_HOT_MOVE_PCT),
 }
 
 _CASTERS = {
@@ -336,6 +339,8 @@ _CASTERS = {
     "late15_addon_usd": _addon_usd,
     "late15_addon_mode": _addon_mode,
     "late15_addon_pct": _pct,
+    "late15_hot_atr_x": _hotx,
+    "late15_hot_move_pct": _hotm,
 }
 
 _state: dict = dict(_DEFAULTS)

@@ -144,10 +144,14 @@ def screen15_markup() -> InlineKeyboardMarkup:
     toggle = Btn("15m ✅ включено" if late15.on() else "15m ⏸ выключено", callback_data="f15t")
     live = Btn("🔴 реально" if late15.live_on() else "🧪 тест", callback_data="f15l")
     addon = Btn("➕ Докупка ✅" if late15.addon_on() else "➕ Докупка ⏸", callback_data="f15a")
+    hotx = Btn("🌪 ATR× " + (f"{late15.hot_atr_x():g}" if late15.hot_atr_x() > 0 else "выкл"), callback_data="in:h15x")
+    hotm = Btn("🌪 ход 10 мин " + (f"{late15.hot_move_pct():g}%" if late15.hot_move_pct() > 0 else "выкл"),
+               callback_data="in:h15m")
     return _menu((toggle, live),
                  (Btn("⏱ Окно", callback_data="in:w15"), Btn("💵 Сумма", callback_data="in:s15")),
                  (addon, Btn("➕ Сумма на уровень", callback_data="in:a15u"),
                   Btn("➕ Уровни", callback_data="in:a15l")),
+                 (hotx, hotm),
                  (Btn("🔄 Обновить", callback_data="f15"), BACK))
 
 
@@ -161,12 +165,18 @@ PROMPTS15 = {
             "«0.5%» (от 0.1 до 100). Реальная — не меньше 5 акций (~$4.76 при уровне 0.95).",
     "a15l": "✏️ Уровни докупки 15m — цены через запятую или пробел: «0.95, 0.94, 0.93» или в центах «95 93 91»; "
             "диапазон «0.95-0.90» — каждый цент. От 0.50 до 0.99, не больше 20 уровней.",
+    "h15x": "✏️ 🌪 Резкий рынок 15m, ATR: не ставить, если ATR в момент входа во столько раз выше, чем 15 минут "
+            "назад — например «2». 0 — выключено. По архиву 15m: ×2 убирает ~12% ставок, ×1.7 — ~21%.",
+    "h15m": "✏️ 🌪 Резкий рынок 15m, ход: не ставить, если цена за 10 минут до входа уже ушла в сторону ставки на "
+            "столько % — например «0.6». 0 — выключено. На 15m ход больше, чем на 5m: у обычной ставки ~0.3%.",
 }
 
 
 def _current15(kind: str) -> str:
     return {"w15": late15.window_phrase(), "s15": late15.stake_text(),
-            "a15u": f"{late15.addon_amount_text()} на уровень", "a15l": late15.levels_text()}.get(kind, "")
+            "a15u": f"{late15.addon_amount_text()} на уровень", "a15l": late15.levels_text(),
+            "h15x": f"×{late15.hot_atr_x():g}" if late15.hot_atr_x() > 0 else "выключено",
+            "h15m": f"{late15.hot_move_pct():g}%" if late15.hot_move_pct() > 0 else "выключено"}.get(kind, "")
 
 
 def prompt15_text(kind: str, head: str = "") -> str:
@@ -203,6 +213,13 @@ def apply15_input(kind: str, text: str) -> str:
     if kind == "a15l":
         runtime_state.set("late15_addon_levels", runtime_state._levels_csv(parse_levels(text)))
         return f"✅ Уровни докупки 15m: {late15.levels_text()}."
+    if kind == "h15x":
+        runtime_state.set("late15_hot_atr_x", parse_number(text.replace("×", "").replace("x", ""),
+                                                            *runtime_state.HOT_ATR_LIMITS))
+        return f"✅ 🌪 Резкий рынок 15m: {late15.hot_text()}."
+    if kind == "h15m":
+        runtime_state.set("late15_hot_move_pct", parse_number(text.replace("%", ""), *runtime_state.HOT_MOVE_LIMITS))
+        return f"✅ 🌪 Резкий рынок 15m: {late15.hot_text()}."
     raise ValueError("неизвестная настройка")
 
 
