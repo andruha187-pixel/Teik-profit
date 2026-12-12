@@ -40,7 +40,9 @@ ask нашей стороны до ADDON_MIN_LEFT_SEC до конца; опус�
 🧪 тест — по стакану, как тестовые ставки (идёт всегда, пока докупка включена);
 🔴 реально — ещё и FAK-ордер, если по окну есть реальная основная ставка, монета
 🔴 и бот в LIVE (не меньше 5 акций). В итоге реальной ставки в Telegram — и
-«с тестовой докупкой было бы …» (или итог с реальной докупкой).
+«с тестовой докупкой было бы …» (или итог с реальной докупкой). Порог по ATR
+(по умолчанию 2.5, у монеты может быть свой): основная ставка была ближе к
+страйку, чем столько ATR, — окно без докупки (строка NOATR с причиной).
 
 🔁 Запись: по каждому окну каждой монеты (и выключенной тоже) — страйк и путь
 [секунд до конца, ask UP, ask DOWN, цена Chainlink, ATR, bid UP, bid DOWN,
@@ -103,7 +105,9 @@ MIN_DRY_ADDON_USDC = 0.05      # тестовая докупка меньше �
 WINDOW_PRESETS = ((210, 200), (220, 200), (190, 180))
 PRICE_PRESETS = ((0.96, 0.97), (0.95, 0.97), (0.92, 0.95))
 DIST_PRESETS = (0.05, 0.08, 0.10, 0.15)
-ATR_PRESETS = (1.5, 2.0, 2.5, 0.0)
+# Реальные ставки 04.11–09.12 (3:20–3:30, 0.96–0.97): от 2.2 ATR проигрышей втрое меньше (3 из 179 против 9 из 306),
+# в среднем +1.7% на ставку против +0.4% от 2.0 ATR.
+ATR_PRESETS = (2.0, 2.2, 2.5, 0.0)
 COIN_DIST_PRESETS = (0.12, 0.15, 0.20)        # 📏 своё у монеты (и для стороны)
 COIN_ATR_PRESETS = (2.5, 3.0)
 SIDE_ATR_PRESETS = (2.5, 3.0, 4.0)            # 📏 своё для стороны UP / DOWN
@@ -113,6 +117,7 @@ STOP_PRESETS = (0.0, 30.0, 60.0, 150.0)
 ADDON_USD_PRESETS = (0.5, 1.0, 2.0, 5.0)
 ADDON_PCT_PRESETS = (0.5, 1.0, 2.0, 5.0)
 ADDON_LEVEL_PRESETS = ((0.95, 0.94, 0.93, 0.92, 0.91, 0.90), (0.95, 0.93, 0.91), (0.93, 0.90))
+ADDON_ATR_PRESETS = (2.5, 3.0, 0.0)          # ➕ докупка только при входе от N ATR (0 — без условия)
 
 
 @dataclass
@@ -452,6 +457,34 @@ def addon_pct(asset: str | None = None) -> float:
     return float(_rs("late_addon_pct") if v is None else v)
 
 
+def addon_min_atr(asset: str | None = None) -> float:
+    """Докупка — только если основная ставка была на отрыве от страйка не меньше N ATR (0 — без условия)."""
+    v = _coin_ad(asset).get("atr")
+    return float((_rs("late_addon_min_atr") or 0.0) if v is None else v)
+
+
+def atr_passes(datr: float | None, th: float) -> bool:
+    """Отрыв входа datr (в ATR) не меньше порога th; порога нет (0) — проходит любой, ATR неизвестен — нет."""
+    return th <= 0 or (datr is not None and datr >= th - 1e-9)
+
+
+def addon_atr_ok(datr: float | None, asset: str | None = None) -> bool:
+    return atr_passes(datr, addon_min_atr(asset))
+
+
+def addon_atr_text(asset: str | None = None) -> str:
+    """«только при входе от 2.5 ATR» или «при любом входе (без условия по ATR)»."""
+    th = addon_min_atr(asset)
+    return f"только при входе от {th:g} ATR" if th > 0 else "при любом входе (без условия по ATR)"
+
+
+def noatr_note(datr: float | None, th: float) -> str:
+    """Почему окно без докупки (в note строки NOATR и в итог окна)."""
+    if datr is None:
+        return f"ATR при входе неизвестен (докупка — от {th:g} ATR)"
+    return f"вход {datr:.2f} ATR — меньше {th:g} ATR, с которых докупка"
+
+
 def addon_usd_for(asset: str) -> float:
     """$ на уровень у монеты (по её докупке): фиксированная или % банка — своего банка монеты (🏦: заданная сумма
     + итог её реальных ставок), а нет его — общего (баланс кошелька, не читается — заданный вручную); банк
@@ -518,8 +551,9 @@ def addon_short(asset: str | None = None) -> str:
     """«✅ 🧪 тест · 0.95–0.90 через 1¢ · по $1 на уровень» или «⏸ выключена» (у монеты — с её настройкой)."""
     if not addon_on(asset):
         return "⏸ выключена"
+    th = addon_min_atr(asset)
     return (f"✅ {addon_mode_text(asset)} · {levels_text(asset=asset)} · по {addon_amount_text(asset)} "
-            "на уровень")
+            "на уровень" + (f" · вход от {th:g} ATR" if th > 0 else ""))
 
 
 def coin_addons_text() -> str:
@@ -1232,15 +1266,23 @@ async def _enter_live(w: Win, info: dict, base: dict, cap: float, usdc: float, n
 
 def _arm_addon(w: Win, info: dict, now: float) -> None:
     """После основной ставки: какие уровни ждут отката — только ниже цены входа (ask по сигналу). В базу —
-    строка ARMED (уровень 0): окно, где докупка была включена, — итоги «с докупкой» считаются по таким окнам."""
+    строка ARMED (уровень 0): окно, где докупка была включена, — итоги «с докупкой» считаются по таким окнам.
+    Вход ближе порога докупки по ATR (или ATR неизвестен) — уровней нет, строка NOATR с причиной: окно без
+    докупки (в итогах «с докупкой» — окно, где докупка ничего не дала)."""
     entry = float(info["ask"])
+    datr = info.get("datr")
     levels = [lv for lv in addon_levels(w.asset) if round(lv, 2) < round(entry, 2)]
-    w.addon = {"side": info["side"], "token": info["token"], "entry": entry, "left": levels, "lock": None}
+    ok = addon_atr_ok(datr, w.asset)
+    w.addon = {"side": info["side"], "token": info["token"], "entry": entry, "datr": datr,
+               "left": levels if ok else [], "lock": None}
+    if ok:
+        status, note = "ARMED", (f"уровни {levels_text(levels)}" if levels else "все уровни не ниже цены входа")
+    else:
+        status, note = "NOATR", noatr_note(datr, addon_min_atr(w.asset))
     storage.addon_log(ts=int(now), asset=w.asset, start_ts=w.start, slug=w.slug, side=info["side"],
                       token_id=info["token"], level=0.0, entry_ask=entry, t_left=round(w.end - now, 1), ask=entry,
-                      size_usdc=0.0, shares=0.0, fee_usdc=0.0, dry_run=1, status="ARMED",
-                      rule=rule_tag(w.asset, info["side"]),
-                      note=f"уровни {levels_text(levels)}" if levels else "все уровни не ниже цены входа")
+                      size_usdc=0.0, shares=0.0, fee_usdc=0.0, dry_run=1, status=status,
+                      rule=rule_tag(w.asset, info["side"]), note=note)
 
 
 def addon_live_why(w: Win, now: float | None = None) -> str | None:
@@ -1274,6 +1316,9 @@ def maybe_addons(now: float | None = None) -> int:
             ad["left"] = []                                # последние секунды — без докупки
             continue
         if not addon_on(w.asset):
+            continue
+        if not addon_atr_ok(ad.get("datr"), w.asset):
+            ad["left"] = []                                # порог ATR подняли уже после входа — без докупки
             continue
         token = ad["token"]
         ask = book_stream.best_ask(token)
@@ -1437,6 +1482,7 @@ def settle_text(t: dict, outcome: str, pnl: float) -> str:
     real = [r for r in rows if not r["dry_run"] and _is_buy(r)]
     test = [r for r in rows if r["dry_run"] and _is_buy(r)]
     armed = any(r["status"] == "ARMED" for r in rows)
+    noatr = next((r for r in rows if r["status"] == "NOATR"), None)
     if real:
         ap = sum(_row_pnl(r, outcome) for r in real)
         s += (f"\n➕ Докупка реально: {buys_text(len(real))} на ${sum(r['size_usdc'] for r in real):.2f} "
@@ -1447,6 +1493,8 @@ def settle_text(t: dict, outcome: str, pnl: float) -> str:
               f"на ${sum(r['size_usdc'] for r in test):.2f}, уровни {levels_text([r['level'] for r in test])})")
     elif armed:
         s += "\n➕ Докупки не было — цена не откатила до уровней ниже входа; итог тот же"
+    elif noatr:
+        s += f"\n➕ Без докупки: {noatr['note'] or 'вход ближе порога ATR'}; итог тот же"
     return s
 
 
@@ -1524,6 +1572,7 @@ def _addon_stats(rows: list[dict]) -> dict:
             "avg_price": (sum(r["price"] for r in buys if r["price"]) / len(buys)) if buys else None,
             "windows": len({(r["asset"], r["start_ts"]) for r in buys}),
             "armed": sum(1 for r in rows if r["status"] == "ARMED"),
+            "noatr": sum(1 for r in rows if r["status"] == "NOATR"),
             "skipped": sum(1 for r in rows if str(r["status"] or "").startswith("SKIP"))}
 
 
@@ -1534,11 +1583,17 @@ def addon_stats(since_ts: int = 0, live: bool = False, asset: str | None = None,
                          and (level is None or abs((r["level"] or 0) - level) < 1e-6)])
 
 
+def _noatr_tail(st: dict) -> str:
+    n = st.get("noatr") or 0
+    return f"; без докупки по ATR (вход ближе порога) — {n} {plural(n, 'окно', 'окна', 'окон')}" if n else ""
+
+
 def addon_line(name: str, st: dict) -> str:
     """«Тест докупки: 12 покупок в 5 окнах из 30 (ср. цена 0.931), выигр. 11/12, +0.42 $ (+3.5%)» — «из 30»:
-    окон, где после ставки докупка ждала отката."""
+    окон, где после ставки докупка ждала отката; «; без докупки по ATR … — 14 окон» — где вход был ближе порога."""
     if not st["bets"]:
-        return f"{name}: покупок нет" + (f" (ждала отката в {windows_text(st['armed'])})" if st["armed"] else "")
+        return (f"{name}: покупок нет" + (f" (ждала отката в {windows_text(st['armed'])})" if st["armed"] else "")
+                + _noatr_tail(st))
     s = f"{name}: {buys_text(st['bets'])} в {windows_text(st['windows'])}" + (
         f" из {st['armed']}" if st["armed"] >= st["windows"] > 0 else "")
     if st["avg_price"]:
@@ -1546,7 +1601,7 @@ def addon_line(name: str, st: dict) -> str:
     if st["settled"]:
         s += (f", выигр. {st['wins']}/{st['settled']}, {st['pnl']:+.2f} $"
               + (f" ({st['pnl'] / st['staked'] * 100:+.1f}%)" if st["staked"] else ""))
-    return s
+    return s + _noatr_tail(st)
 
 
 def addon_level_line(since_ts: int = 0, live: bool = False, asset: str | None = None) -> str | None:
@@ -1563,10 +1618,10 @@ def addon_level_line(since_ts: int = 0, live: bool = False, asset: str | None = 
 
 def with_addon(since_ts: int = 0, live: bool = True) -> dict | None:
     """Закрытые основные ставки (реальные или тестовые) с since_ts — только в окнах, где докупка была включена
-    (строка ARMED), — и ТЕСТОВАЯ докупка в тех же окнах: итог ставок, итог докупки, сколько покупок и в скольких
-    окнах. None — таких ставок нет."""
+    (строка ARMED или NOATR — вход ближе порога ATR, докупка ничего не дала), — и ТЕСТОВАЯ докупка в тех же
+    окнах: итог ставок, итог докупки, сколько покупок и в скольких окнах. None — таких ставок нет."""
     adds_all = [r for r in storage.addons_since(since_ts) if r["dry_run"]]
-    armed = {(r["asset"], r["start_ts"]) for r in adds_all if r["status"] == "ARMED"}
+    armed = {(r["asset"], r["start_ts"]) for r in adds_all if r["status"] in ("ARMED", "NOATR")}
     bets = [t for t in storage.trades_since(since_ts) if bool(t["dry_run"]) != live and t["outcome"] and _is_buy(t)
             and (t["asset"], t["start_ts"]) in armed]
     if not bets:

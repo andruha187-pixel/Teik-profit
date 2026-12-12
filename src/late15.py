@@ -12,7 +12,8 @@ ask + 1¢, не исполнилось — снова, пока идёт окн�
 
 ➕ Докупка 15m: после ставки цена нашей стороны опустилась до уровня (по умолчанию 0.95…0.90) — покупка не дороже
 него, каждый уровень — раз за окно, пока до конца не меньше 10 с. Тестовая — всегда (пока включена), реальная —
-только если по окну есть реальная ставка 15m.
+только если по окну есть реальная ставка 15m. Порог по ATR (по умолчанию 3): ставка была ближе к страйку, чем
+столько ATR, — окно без докупки (строка NOATR с причиной).
 
 Отдельно от 5m: свои таблицы (late15_windows, late15_trades, late15_addons) — в итоги и банки монет 5m не попадает;
 свой цикл — ошибка здесь не задевает тик 5m. Общее с 5m: кошелёк, режим LIVE / DRY RUN и дневной стоп реальных
@@ -202,6 +203,16 @@ def addon_pct() -> float:
     return float(runtime_state.get("late15_addon_pct"))
 
 
+def addon_min_atr() -> float:
+    """Докупка 15m — только если ставка была на отрыве от страйка не меньше N ATR (0 — без условия)."""
+    return float(runtime_state.get("late15_addon_min_atr") or 0.0)
+
+
+def addon_atr_text() -> str:
+    th = addon_min_atr()
+    return f"только при входе от {th:g} ATR" if th > 0 else "при любом входе (без условия по ATR)"
+
+
 def addon_usd() -> float:
     """$ на уровень сейчас: фиксированная или % от банка (банк неизвестен — фиксированная)."""
     amt = _of_bank(addon_pct(), runtime_state.ADDON_USD_LIMITS[1]) if addon_mode() == "pct" else None
@@ -298,7 +309,8 @@ def rule_short() -> str:
 def addon_short() -> str:
     if not addon_on():
         return "⏸ выключена"
-    return f"✅ {levels_text()}, {addon_amount_text()} на уровень"
+    th = addon_min_atr()
+    return f"✅ {levels_text()}, {addon_amount_text()} на уровень" + (f", вход от {th:g} ATR" if th > 0 else "")
 
 
 def live_blocked(now: float | None = None) -> str | None:
@@ -793,14 +805,21 @@ async def _enter_live(w: Win, info: dict, base: dict, cap: float, usdc: float, n
 # ------------------------------------------------------- ➕ докупка 15m ----
 
 def _arm_addon(w: Win, info: dict, now: float) -> None:
-    """После ставки: какие уровни ждут отката — только ниже цены входа. В базу — строка ARMED (уровень 0)."""
+    """После ставки: какие уровни ждут отката — только ниже цены входа. В базу — строка ARMED (уровень 0); вход
+    ближе порога докупки по ATR (или ATR неизвестен) — уровней нет, строка NOATR с причиной."""
     entry = float(info["ask"])
+    datr = info.get("datr")
     levels = [lv for lv in addon_levels() if round(lv, 2) < round(entry, 2)]
-    w.addon = {"side": info["side"], "token": info["token"], "entry": entry, "left": levels, "lock": None}
+    ok = lb.atr_passes(datr, addon_min_atr())
+    w.addon = {"side": info["side"], "token": info["token"], "entry": entry, "datr": datr,
+               "left": levels if ok else [], "lock": None}
+    if ok:
+        status, note = "ARMED", (f"уровни {levels_text(levels)}" if levels else "все уровни не ниже цены входа")
+    else:
+        status, note = "NOATR", lb.noatr_note(datr, addon_min_atr())
     storage.a15_log(ts=int(now), asset=w.asset, start_ts=w.start, slug=w.slug, side=info["side"],
                     token_id=info["token"], level=0.0, entry_ask=entry, t_left=round(w.end - now, 1), ask=entry,
-                    size_usdc=0.0, shares=0.0, fee_usdc=0.0, dry_run=1, status="ARMED", rule=rule_tag(),
-                    note=f"уровни {levels_text(levels)}" if levels else "все уровни не ниже цены входа")
+                    size_usdc=0.0, shares=0.0, fee_usdc=0.0, dry_run=1, status=status, rule=rule_tag(), note=note)
 
 
 def addon_live_why(w: Win, now: float | None = None) -> str | None:
@@ -830,6 +849,9 @@ def maybe_addons(now: float | None = None) -> int:
             ad["left"] = []                                # последние секунды — без докупки
             continue
         if not addon_on():
+            continue
+        if not lb.atr_passes(ad.get("datr"), addon_min_atr()):
+            ad["left"] = []                                # порог ATR подняли уже после входа — без докупки
             continue
         token = ad["token"]
         ask = book_stream.best_ask(token)
@@ -968,6 +990,7 @@ def settle_text(t: dict, outcome: str, pnl: float) -> str:
     real = [r for r in rows if not r["dry_run"] and lb._is_buy(r)]
     test = [r for r in rows if r["dry_run"] and lb._is_buy(r)]
     armed = any(r["status"] == "ARMED" for r in rows)
+    noatr = next((r for r in rows if r["status"] == "NOATR"), None)
     if real:
         ap = sum(lb._row_pnl(r, outcome) for r in real)
         s += (f"\n➕ Докупка реально: {lb.buys_text(len(real))} на ${sum(r['size_usdc'] for r in real):.2f} "
@@ -978,6 +1001,8 @@ def settle_text(t: dict, outcome: str, pnl: float) -> str:
               f"на ${sum(r['size_usdc'] for r in test):.2f}, уровни {levels_text([r['level'] for r in test])})")
     elif armed:
         s += "\n➕ Докупки не было — цена не откатила до уровней ниже входа; итог тот же"
+    elif noatr:
+        s += f"\n➕ Без докупки: {noatr['note'] or 'вход ближе порога ATR'}; итог тот же"
     return s
 
 

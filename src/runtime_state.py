@@ -129,6 +129,11 @@ DIST_LIMITS = (0.0, 5.0)           # до страйка, % (0 — без усл
 ATR_LIMITS = (0.0, 20.0)           # до страйка, ATR (0 — без условия)
 
 
+def _addon_atr(v) -> float:
+    """➕ Докупка — только при входе на отрыве от страйка ≥ N ATR (0 — без условия)."""
+    return round(min(ATR_LIMITS[1], max(ATR_LIMITS[0], float(v))), 2)
+
+
 RULE_KEYS = ("dist", "atr", "dist_UP", "atr_UP", "dist_DOWN", "atr_DOWN")
 
 
@@ -156,8 +161,8 @@ def _rules_json(v) -> str:
 
 def _coin_addons_json(v) -> str:
     """Своя докупка монеты: {"btc": {"on": false}, "sol": {"levels": "0.95,0.93", "mode": "pct", "pct": 1.0}} —
-    вкл/выкл (on), 🔴 реально (live), уровни, сумма на уровень ($ — usd или % банка — pct, mode — что из них);
-    поля нет — как в общей докупке."""
+    вкл/выкл (on), 🔴 реально (live), уровни, сумма на уровень ($ — usd или % банка — pct, mode — что из них),
+    только при входе от N ATR (atr, 0 — без условия); поля нет — как в общей докупке."""
     raw = json.loads(v) if isinstance(v, str) else dict(v or {})
     out = {}
     for asset, cfg in (raw or {}).items():
@@ -174,7 +179,7 @@ def _coin_addons_json(v) -> str:
                 pass
         if str(cfg.get("mode")) in ADDON_MODES:
             c["mode"] = str(cfg["mode"])
-        for key, fn in (("usd", _addon_usd), ("pct", _pct)):
+        for key, fn in (("usd", _addon_usd), ("pct", _pct), ("atr", _addon_atr)):
             if cfg.get(key) is not None:
                 try:
                     c[key] = fn(cfg[key])
@@ -271,6 +276,8 @@ _DEFAULTS = {
     # сумма на уровень: "usd" — late_addon_usd, "pct" — late_addon_pct % от банка (как у ставки монеты)
     "late_addon_mode": "pct" if settings.LATE_ADDON_PCT > 0 else "usd",
     "late_addon_pct": _pct(settings.LATE_ADDON_PCT if settings.LATE_ADDON_PCT > 0 else 1.0),
+    # докупка — только если основная ставка была на отрыве от страйка ≥ N ATR (0 — без условия)
+    "late_addon_min_atr": _addon_atr(settings.LATE_ADDON_MIN_ATR),
     # своё правило монеты (до страйка % и ATR; можно отдельно для UP / DOWN) и своя докупка монеты — поля нет —
     # общее; по умолчанию — пресет монет (LATE_COIN_PRESET)
     "late_coin_rules": _rules_json(PRESET_COIN_RULES) if settings.LATE_COIN_PRESET else "{}",
@@ -293,6 +300,8 @@ _DEFAULTS = {
     # сумма на уровень докупки 15m: "usd" — late15_addon_usd, "pct" — late15_addon_pct % от банка
     "late15_addon_mode": "pct" if settings.LATE15_ADDON_PCT > 0 else "usd",
     "late15_addon_pct": _pct(settings.LATE15_ADDON_PCT if settings.LATE15_ADDON_PCT > 0 else 0.5),
+    # докупка 15m — только если ставка была на отрыве от страйка ≥ N ATR (0 — без условия)
+    "late15_addon_min_atr": _addon_atr(settings.LATE15_ADDON_MIN_ATR),
     # 🌪 резкий рынок 15m: ATR × за 15 мин и ход за 10 мин, % — от момента входа (0 — выключено)
     "late15_hot_atr_x": _hotx(settings.LATE15_HOT_ATR_X),
     "late15_hot_move_pct": _hotm(settings.LATE15_HOT_MOVE_PCT),
@@ -324,6 +333,7 @@ _CASTERS = {
     "late_addon_usd": _addon_usd,
     "late_addon_mode": _addon_mode,
     "late_addon_pct": _pct,
+    "late_addon_min_atr": _addon_atr,
     "late_coin_rules": _rules_json,
     "late_coin_addons": _coin_addons_json,
     "late_preset_v": lambda v: int(float(v)),
@@ -339,6 +349,7 @@ _CASTERS = {
     "late15_addon_usd": _addon_usd,
     "late15_addon_mode": _addon_mode,
     "late15_addon_pct": _pct,
+    "late15_addon_min_atr": _addon_atr,
     "late15_hot_atr_x": _hotx,
     "late15_hot_move_pct": _hotm,
 }
@@ -545,7 +556,7 @@ def set_coin_rule(asset: str, key: str, value: float | None) -> None:
     set("late_coin_rules", _rules_json(rules))
 
 
-# --- ➕ Своя докупка монеты: on / live / levels / mode / usd / pct; поля нет — как в общей ---
+# --- ➕ Своя докупка монеты: on / live / levels / mode / usd / pct / atr; поля нет — как в общей ---
 
 def coin_addons() -> dict:
     try:
@@ -559,8 +570,9 @@ def coin_addon(asset: str) -> dict:
 
 
 def set_coin_addon(asset: str, **fields) -> None:
-    """Поля своей докупки монеты: on=, live=, levels= (список или «0.95,0.94»), mode= ("usd"/"pct"), usd=, pct=.
-    Значение None — поле снова общее. Уровни без единого годного — ValueError."""
+    """Поля своей докупки монеты: on=, live=, levels= (список или «0.95,0.94»), mode= ("usd"/"pct"), usd=, pct=,
+    atr= (только при входе от N ATR, 0 — без условия). Значение None — поле снова общее. Уровни без единого
+    годного — ValueError."""
     addons = coin_addons()
     cfg = dict(addons.get(asset.lower()) or {})
     for key, value in fields.items():

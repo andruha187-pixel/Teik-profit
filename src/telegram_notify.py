@@ -9,9 +9,9 @@
                  🎯 сторона реальных ставок (обе / только UP / только DOWN)
   ➕ Докупка    — докупка на откате после ставки: ✅ вкл / ⏸ выкл, 🧪 тест / 🔴 реально
                  (своё, независимо от основной стратегии), уровни цены, сумма на уровень —
-                 фиксированная $ или % от банка
+                 фиксированная $ или % от банка, только при входе от N ATR
   📊 Статистика · 📤 Файлы · ⏱ 15m (ставки на 15-минутных рынках: вкл/выкл, 🧪 тест / 🔴 реально,
-                 окно входа, сумма, ➕ докупка 15m — вкл/выкл, $ на уровень, уровни)
+                 окно входа, сумма, ➕ докупка 15m — вкл/выкл, от N ATR, $ на уровень, уровни)
   🔴 Включить LIVE (с подтверждением) / 🧪 Выключить LIVE
 
 Реальная ставка уходит, только если монета включена и 🔴, а бот в 🔴 LIVE.
@@ -144,13 +144,15 @@ def screen15_markup() -> InlineKeyboardMarkup:
     toggle = Btn("15m ✅ включено" if late15.on() else "15m ⏸ выключено", callback_data="f15t")
     live = Btn("🔴 реально" if late15.live_on() else "🧪 тест", callback_data="f15l")
     addon = Btn("➕ Докупка ✅" if late15.addon_on() else "➕ Докупка ⏸", callback_data="f15a")
+    th = late15.addon_min_atr()
+    addon_atr = Btn(f"➕ от {th:g} ATR" if th > 0 else "➕ ATR выкл", callback_data="in:a15a")
     hotx = Btn("🌪 ATR× " + (f"{late15.hot_atr_x():g}" if late15.hot_atr_x() > 0 else "выкл"), callback_data="in:h15x")
     hotm = Btn("🌪 ход 10 мин " + (f"{late15.hot_move_pct():g}%" if late15.hot_move_pct() > 0 else "выкл"),
                callback_data="in:h15m")
     return _menu((toggle, live),
                  (Btn("⏱ Окно", callback_data="in:w15"), Btn("💵 Сумма", callback_data="in:s15")),
-                 (addon, Btn("➕ Сумма на уровень", callback_data="in:a15u"),
-                  Btn("➕ Уровни", callback_data="in:a15l")),
+                 (addon, addon_atr),
+                 (Btn("➕ Сумма на уровень", callback_data="in:a15u"), Btn("➕ Уровни", callback_data="in:a15l")),
                  (hotx, hotm),
                  (Btn("🔄 Обновить", callback_data="f15"), BACK))
 
@@ -165,6 +167,9 @@ PROMPTS15 = {
             "«0.5%» (от 0.1 до 100). Реальная — не меньше 5 акций (~$4.76 при уровне 0.95).",
     "a15l": "✏️ Уровни докупки 15m — цены через запятую или пробел: «0.95, 0.94, 0.93» или в центах «95 93 91»; "
             "диапазон «0.95-0.90» — каждый цент. От 0.50 до 0.99, не больше 20 уровней.",
+    "a15a": "✏️ Докупка 15m — только если ставка была на отрыве от страйка не меньше N ATR: например «3». "
+            "0 — при любом входе. Вход ближе — окно без докупки. По докупкам 15m 25.11–08.12 (158 реальных): "
+            "вход ниже 3 ATR — 11 проигрышей из 39, −$50; от 3 ATR — 0 из 119, +$44.",
     "h15x": "✏️ 🌪 Резкий рынок 15m, ATR: не ставить, если ATR в момент входа во столько раз выше, чем 15 минут "
             "назад — например «2». 0 — выключено. По архиву 15m: ×2 убирает ~12% ставок, ×1.7 — ~21%.",
     "h15m": "✏️ 🌪 Резкий рынок 15m, ход: не ставить, если цена за 10 минут до входа уже ушла в сторону ставки на "
@@ -175,6 +180,7 @@ PROMPTS15 = {
 def _current15(kind: str) -> str:
     return {"w15": late15.window_phrase(), "s15": late15.stake_text(),
             "a15u": f"{late15.addon_amount_text()} на уровень", "a15l": late15.levels_text(),
+            "a15a": late15.addon_atr_text(),
             "h15x": f"×{late15.hot_atr_x():g}" if late15.hot_atr_x() > 0 else "выключено",
             "h15m": f"{late15.hot_move_pct():g}%" if late15.hot_move_pct() > 0 else "выключено"}.get(kind, "")
 
@@ -213,6 +219,9 @@ def apply15_input(kind: str, text: str) -> str:
     if kind == "a15l":
         runtime_state.set("late15_addon_levels", runtime_state._levels_csv(parse_levels(text)))
         return f"✅ Уровни докупки 15m: {late15.levels_text()}."
+    if kind == "a15a":
+        runtime_state.set("late15_addon_min_atr", parse_addon_atr(text))
+        return f"✅ Докупка 15m — {late15.addon_atr_text()}."
     if kind == "h15x":
         runtime_state.set("late15_hot_atr_x", parse_number(text.replace("×", "").replace("x", ""),
                                                             *runtime_state.HOT_ATR_LIMITS))
@@ -538,6 +547,11 @@ def addon_text(head: str = "") -> str:
         "• У каждой монеты может быть своя докупка (кнопки монет ниже): вкл/выкл, 🧪/🔴, уровни, сумма — "
         "чего не задано, берётся отсюда (общая).",
         "Своя у монет: " + (lb.coin_addons_text() or "ни у одной — у всех общая") + ".",
+        (f"• Порог ATR: докупка, только если основная ставка была на отрыве от страйка не меньше "
+         f"{lb.addon_min_atr():g} ATR (ATR(7) по минутным свечам); вход ближе — окно без докупки."
+         if lb.addon_min_atr() > 0 else "• Порог ATR: выключен — докупка при любом входе."),
+        "  По реальным докупкам 05.11–09.12: при входе 2.0–2.5 ATR — 360 докупок, −$75; от 2.5 ATR — 177, "
+        "проигрышей 2, +$55 (у BTC и ETH по отдельности — так же).",
         "",
         "На архиве (вход 3:30–3:20 по 0.96–0.97): после сигнала цена BTC/ETH откатывала до 0.93 примерно в 40% "
         "окон, и докупка на откате была в плюсе во всех периодах. Но проигрышные окна откатывают всегда — с "
@@ -559,9 +573,16 @@ def addon_markup() -> InlineKeyboardMarkup:
               for v in lb.ADDON_PCT_PRESETS) + (Btn("✏️ %", callback_data="in:adp"),),
         tuple(Btn(_mark(_same_levels(levels, p)) + _levels_label(p), callback_data=f"adv:{i}")
               for i, p in enumerate(lb.ADDON_LEVEL_PRESETS)) + (Btn("✏️ уровни", callback_data="in:adlv"),),
+        tuple(Btn(_mark(_same(lb.addon_min_atr(), v)) + _atr_label(v), callback_data=f"ada:{v:g}")
+              for v in lb.ADDON_ATR_PRESETS) + (Btn("✏️ ATR", callback_data="in:ada"),),
         *_coin_rows(),
         (Btn("🔄 Обновить", callback_data="ad"), Btn("◀️ Настройки", callback_data="se"), BACK),
     )
+
+
+def _atr_label(v: float) -> str:
+    """Кнопка порога ATR докупки: «≥2.5 ATR» / «ATR выкл»."""
+    return f"≥{v:g} ATR" if v > 0 else "ATR выкл"
 
 
 def _coin_rows() -> list[tuple]:
@@ -581,6 +602,8 @@ def confirm_addon_live_text() -> str:
              f"проигрыш такого окна — основная ставка + до ~${total:.2f}.",
              "Реальные ордера — только по монетам 🔴 и когда бот в 🔴 LIVE; дневной стоп и банк монеты считают и "
              "докупку. Тестовая докупка идёт как раньше."]
+    if lb.addon_min_atr() > 0:
+        lines.append(f"Докупка — {lb.addon_atr_text()} (у монеты может быть свой порог).")
     if runtime_state.get("dry_run"):
         lines.append("Сейчас бот в 🧪 DRY RUN — реальных ордеров не будет, пока не включишь LIVE.")
     return "\n".join(lines)
@@ -595,11 +618,14 @@ ADDON_PROMPTS = {
     "adlv": "✏️ Уровни докупки — цены через запятую или пробел: «0.95, 0.94, 0.93» или в центах «95 93 91»; "
             "диапазон «0.95-0.90» — каждый цент. От 0.50 до 0.99, не больше 20 уровней. Уровни не ниже цены "
             "входа бот пропускает.",
+    "ada": "✏️ Докупка — только если основная ставка была на отрыве от страйка не меньше N ATR: например «2.5» "
+           "(от 0 до 20). 0 — при любом входе. Вход ближе — окно без докупки.",
 }
 
 
 def addon_prompt_text(kind: str, head: str = "") -> str:
-    cur = f"{late_bot.addon_amount_text()} на уровень" if kind in ("adu", "adp") else late_bot.levels_text()
+    cur = (f"{late_bot.addon_amount_text()} на уровень" if kind in ("adu", "adp")
+           else late_bot.addon_atr_text() if kind == "ada" else late_bot.levels_text())
     return ((head + "\n\n") if head else "") + ADDON_PROMPTS[kind] + f"\nСейчас: {cur}."
 
 
@@ -651,6 +677,19 @@ def apply_addon_levels(levels) -> str:
     return f"✅ Уровни докупки: {late_bot.levels_text()}."
 
 
+def parse_addon_atr(text: str) -> float:
+    """«2.5», «2,5 ATR», «≥3», «0» / «выкл» → порог ATR докупки (0 — без условия)."""
+    t = re.sub(r"(?i)atr|[≥>=]", " ", text or "")
+    return runtime_state._addon_atr(parse_number(t, *runtime_state.ATR_LIMITS))
+
+
+def apply_addon_atr(v: float) -> str:
+    runtime_state.set("late_addon_min_atr", runtime_state._addon_atr(v))
+    own = [a.upper() for a in settings.ASSETS if "atr" in runtime_state.coin_addon(a)]
+    return (f"✅ Докупка — {late_bot.addon_atr_text()}."
+            + (f" Свой порог у {', '.join(own)} — не меняется." if own else ""))
+
+
 def apply_addon_input(kind: str, text: str) -> str:
     if kind == "adu":
         return apply_addon_usd(parse_number(text.replace("$", ""), *runtime_state.ADDON_USD_LIMITS, allow_off=False))
@@ -658,6 +697,8 @@ def apply_addon_input(kind: str, text: str) -> str:
         return apply_addon_pct(parse_number(text.replace("%", ""), *runtime_state.PCT_LIMITS, allow_off=False))
     if kind == "adlv":
         return apply_addon_levels(parse_levels(text))
+    if kind == "ada":
+        return apply_addon_atr(parse_addon_atr(text))
     raise ValueError("неизвестная настройка")
 
 
@@ -699,6 +740,10 @@ def _handle_addon(cmd: str, parts: list[str]) -> tuple[str, InlineKeyboardMarkup
         i = int(parts[1]) if parts[1].isdigit() else -1
         if 0 <= i < len(lb.ADDON_LEVEL_PRESETS) and not _same_levels(lb.addon_levels(), lb.ADDON_LEVEL_PRESETS[i]):
             head = apply_addon_levels(lb.ADDON_LEVEL_PRESETS[i])
+    elif cmd == "ada" and len(parts) == 2:
+        v = _float(parts[1])
+        if v is not None and any(_same(v, x) for x in lb.ADDON_ATR_PRESETS) and not _same(v, lb.addon_min_atr()):
+            head = apply_addon_atr(v)
     return addon_text(head), addon_markup()
 
 # ------------------------------------------------------ ➕ докупка монеты ----
@@ -723,6 +768,7 @@ def coin_addon_text(asset: str, head: str = "") -> str:
         f"• Режим: {lb.addon_mode_text(asset)}{_own(asset, 'live')}",
         f"• Уровни: {lb.levels_text(asset=asset)}{_own(asset, 'levels')}",
         f"• Сумма на уровень: {amount}" + (" (своё)" if own_amount else " (общее)"),
+        f"• Порог ATR: {lb.addon_atr_text(asset)}{_own(asset, 'atr')}",
         f"• Реально (🔴, монета 🔴, бот в LIVE) — не меньше 5 акций на уровень: на все уровни до ~${total:.2f} "
         "за окно сверх основной ставки.",
         "",
@@ -758,6 +804,8 @@ def coin_addon_markup(asset: str) -> InlineKeyboardMarkup:
               for v in lb.ADDON_PCT_PRESETS) + (Btn("✏️ %", callback_data=f"in:akp:{asset}"),),
         tuple(Btn(_mark(_same_levels(levels, p)) + _levels_label(p), callback_data=f"acv:{asset}:{i}")
               for i, p in enumerate(lb.ADDON_LEVEL_PRESETS)) + (Btn("✏️ уровни", callback_data=f"in:aklv:{asset}"),),
+        tuple(Btn(_mark(_same(lb.addon_min_atr(asset), v)) + _atr_label(v), callback_data=f"aca:{asset}:{v:g}")
+              for v in lb.ADDON_ATR_PRESETS) + (Btn("✏️ ATR", callback_data=f"in:aka:{asset}"),),
     ]
     if lb.addon_custom(asset):
         rows.append((Btn("↩️ как общая", callback_data=f"acx:{asset}"),))
@@ -790,12 +838,15 @@ COIN_ADDON_PROMPTS = {
            "{A} (🏦), а нет его — общий; неизвестен — фиксированная $.",
     "aklv": "✏️ Уровни докупки {A} — цены через запятую или пробел: «0.95, 0.94» или в центах «95 93»; диапазон "
             "«0.95-0.90» — каждый цент. От 0.50 до 0.99, не больше 20 уровней.",
+    "aka": "✏️ Докупка {A} — только если основная ставка была на отрыве от страйка не меньше N ATR: например «3» "
+           "(от 0 до 20). 0 — при любом входе.",
 }
 
 
 def coin_addon_prompt_text(kind: str, asset: str, head: str = "") -> str:
     lb = late_bot
-    cur = (f"{lb.addon_amount_text(asset)} на уровень" if kind in ("aku", "akp") else lb.levels_text(asset=asset))
+    cur = (f"{lb.addon_amount_text(asset)} на уровень" if kind in ("aku", "akp")
+           else lb.addon_atr_text(asset) if kind == "aka" else lb.levels_text(asset=asset))
     return ((head + "\n\n") if head else "") + COIN_ADDON_PROMPTS[kind].format(A=asset.upper()) + f"\nСейчас: {cur}."
 
 
@@ -813,6 +864,8 @@ def apply_coin_addon_input(kind: str, asset: str, text: str) -> str:
         return apply_coin_addon(asset, pct=round(v, 2), mode="pct")
     if kind == "aklv":
         return apply_coin_addon(asset, levels=parse_levels(text))
+    if kind == "aka":
+        return apply_coin_addon(asset, atr=parse_addon_atr(text))
     raise ValueError("неизвестная настройка")
 
 
@@ -848,6 +901,10 @@ def _handle_coin_addon(cmd: str, parts: list[str]) -> tuple[str, InlineKeyboardM
         i = int(parts[2]) if parts[2].isdigit() else -1
         if 0 <= i < len(lb.ADDON_LEVEL_PRESETS) and not _same_levels(lb.addon_levels(asset), lb.ADDON_LEVEL_PRESETS[i]):
             head = apply_coin_addon(asset, levels=list(lb.ADDON_LEVEL_PRESETS[i]))
+    elif cmd == "aca" and len(parts) == 3:
+        v = _float(parts[2])
+        if v is not None and any(_same(v, x) for x in lb.ADDON_ATR_PRESETS) and not _same(v, lb.addon_min_atr(asset)):
+            head = apply_coin_addon(asset, atr=v)
     elif cmd == "acx" and lb.addon_custom(asset):
         runtime_state.clear_coin_addon(asset)
         head = f"✅ Докупка {a} — снова как общая: {lb.addon_short(asset)}."
@@ -1287,9 +1344,9 @@ async def handle(data: str) -> tuple[str, InlineKeyboardMarkup]:
         return settings_text("Ввод отменён."), settings_markup()
     if cmd == "se":
         return settings_text(), settings_markup()
-    if cmd in ("ad", "adt", "adl", "adly", "adu", "adp", "adv"):
+    if cmd in ("ad", "adt", "adl", "adly", "adu", "adp", "adv", "ada"):
         return _handle_addon(cmd, parts)
-    if cmd in ("ac", "act", "acl", "acly", "acu", "acp", "acv", "acx") and len(parts) >= 2 \
+    if cmd in ("ac", "act", "acl", "acly", "acu", "acp", "acv", "aca", "acx") and len(parts) >= 2 \
             and parts[1] in settings.ASSETS:
         return _handle_coin_addon(cmd, parts)
     res = _handle_settings(cmd, parts)
