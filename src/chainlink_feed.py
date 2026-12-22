@@ -2,22 +2,23 @@
 Цена Chainlink — та, по которой Polymarket закрывает Up/Down-рынки.
 
 Зачем боту. Исход окна 5m — «Up», если цена Chainlink в конце не ниже, чем в
-начале (страйк). Бот ⏱ берёт отсюда страйк (цена на начало окна), текущую цену
-(насколько она ушла от страйка — главное условие входа) и цену на конце окна
-(ранний исход, если стакан в последние секунды его не показал). Официальный
-исход приходит позже из Gamma API.
+начале (страйк). Боты берут отсюда страйк, текущую цену (насколько она ушла от
+страйка — главное условие входа) и цену на конце окна (ранний исход, если стакан
+в последние секунды его не показал). Официальный исход приходит позже из Gamma
+API. Файл общий у бота стратегий и бота позднего входа.
 
-Источники — оба от самого Polymarket, без сторонних ключей:
-1. PolyBolt — новый поток цен Polymarket: wss://ws-live-v2.polymarket.com/ws,
-   канал price.crypto (источник по умолчанию — Chainlink), символы btcusd,
-   ethusd, … Нужны API-ключи CLOB (apiKey/secret/passphrase): берём из
-   POLY_API_KEY/POLY_API_SECRET/POLY_API_PASSPHRASE, иначе из SDK-клиента или
-   выводим из POLY_PRIVATE_KEY (только чтение существующих ключей —
-   GET /auth/derive-api-key, новых не создаём).
-2. Старый RTDS: wss://ws-live-data.polymarket.com, тема crypto_prices_chainlink,
-   символы btc/usd, … Без ключей. Polymarket объявил его устаревшим и
-   отключит — пока работает, держим запасным.
-Цены обоих складываются в одну историю по монете (время — метка оракула).
+Источники (v3.3.13):
+1. PolyBolt — поток цен Polymarket: wss://ws-live-v2.polymarket.com/ws, канал price.crypto. С 30.11.2026 00:00 UTC в
+   фильтре подписки обязателен provider (без него — ошибка provider_required, 4011), а цену Chainlink отдают только с
+   личным ключом Chainlink — поле chainlink_api_key в первом кадре auth (без него — chainlink_key_required, 4010; ключ
+   без доступа к монете — chainlink_not_entitled, 4012). Ключ — переменная CHAINLINK_API_KEY (в приложении Chainlink,
+   раздел Data Streams, это поле «Username»). Плюс, как и раньше, ключи CLOB (POLY_API_KEY/… или из приватного ключа).
+2. Биржи (src/exch_feed.py) — Binance и Coinbase в масштабе Chainlink, без ключей: когда ключа Chainlink нет или
+   PolyBolt молчит. Масштаб и точность — по официальным страйкам Polymarket (Gamma, priceToBeat) каждые 5 минут.
+3. Старый RTDS (wss://ws-live-data.polymarket.com) Polymarket выключил 21.12.2026 в 16:58:50 UTC: на подписку отвечает
+   «Price topics moved to PolyBolt». По умолчанию бот к нему больше не ходит (CHAINLINK_USE_RTDS=false).
+Историю по монете в каждый момент ведёт один источник (Chainlink, если он свежий, иначе биржи): цены разных
+источников не смешиваются, при смене история переписывается целиком, а запомненные страйки забываются.
 """
 from __future__ import annotations
 import asyncio
@@ -26,6 +27,7 @@ import json
 import logging
 import random
 import time
+from collections import deque
 from dataclasses import dataclass, field
 
 import websockets
@@ -45,6 +47,10 @@ AUTH_TIMEOUT_SEC = 10
 AUTH_FAIL_RETRY_SEC = 600      # ключи не подошли — не долбим сервер, пробуем раз в 10 мин
 MAX_BACKOFF_SEC = 60
 MAX_BACKOFF_DEAD_SEC = 300     # старый RTDS после отключения — раз в 5 мин
+CL, EX = "chainlink", "exch"   # кто сейчас ведёт историю монеты: Chainlink или биржи (src/exch_feed.py)
+CL_SILENT_SEC = 10.0           # Chainlink молчит дольше — историю ведут биржи
+CL_READY_SEC = 100.0           # возврат на Chainlink — когда его точки идут без дыр хотя бы столько (снапшот PolyBolt —
+                               # 2 минуты, поэтому при подключении — сразу)
 
 
 def _now() -> float:
@@ -69,6 +75,13 @@ _last_rx: dict[str, float] = {}      # монета -> наше время по�
 _source: dict[str, str] = {}         # монета -> поставщик цены (chainlink, …)
 _strikes: dict[str, float] = {}      # слаг рынка -> страйк Chainlink
 _transports: dict[str, Transport] = {"polybolt": Transport("polybolt"), "rtds": Transport("rtds")}
+_active: dict[str, str] = {}         # монета -> CL | EX: кто ведёт историю
+_buf: dict[tuple, deque] = {}        # (CL | EX, монета) -> его точки (время, цена) — чтобы переключиться без дыры
+_buf_rx: dict[tuple, float] = {}     # (CL | EX, монета) -> наше время последней точки
+_ex_name: dict[str, str] = {}        # монета -> какие биржи дают цену («Binance + Coinbase»)
+_distrust: dict[str, str] = {}       # монета -> почему ценам бирж сейчас не верим ("" — верим)
+_ex_gap: dict[str, float] = {}       # монета -> минимальный отрыв от страйка, %, который цена бирж различает надёжно
+_rebuild_listeners: list = []        # fn(монета): история переписана (другой источник или масштаб) — забыть страйки
 # Кому ещё отдавать точки цены: fn(монета, время оракула с, цена, наше время с).
 # Сейчас слушателей нет — крючок оставлен для исследований.
 _listeners: list = []
@@ -91,6 +104,8 @@ def reset() -> None:
     _last_rx.clear()
     _source.clear()
     _strikes.clear()
+    for d in (_active, _buf, _buf_rx, _ex_name, _distrust, _ex_gap):
+        d.clear()
     for k in list(_transports):
         _transports[k] = Transport(k)
 
@@ -250,20 +265,145 @@ def add_point(asset: str, ts_sec: float, value: float, source: str | None = None
         del vals[:drop]
 
 
+# --- кто ведёт историю: Chainlink или биржи (v3.3.13) ---
+
+def add_rebuild_listener(fn) -> None:
+    if fn not in _rebuild_listeners:
+        _rebuild_listeners.append(fn)
+
+
+def mode() -> str:
+    """auto — Chainlink, если есть, иначе биржи; chainlink / exch — только этот источник."""
+    m = str(getattr(settings, "PRICE_SOURCE", "auto") or "auto").strip().lower()
+    return m if m in (CL, EX) else "auto"
+
+
+def active(asset: str) -> str | None:
+    """Кто сейчас ведёт цену монеты: "chainlink", "exch" или None (цены ещё не было)."""
+    return _active.get(asset.lower())
+
+
+def on_exch(asset: str) -> bool:
+    return _active.get(asset.lower()) == EX
+
+
+def _span(points: deque) -> float:
+    """Сколько секунд до последней точки история идёт без дыр длиннее TWAP_MAX_GAP_SEC."""
+    if not points:
+        return 0.0
+    prev = last = points[-1][0]
+    for t, _v in reversed(points):
+        if prev - t > TWAP_MAX_GAP_SEC:
+            break
+        prev = t
+    return last - prev
+
+
+def _rebuild(asset: str, who: str) -> None:
+    """Переписать историю монеты точками источника who и сказать всем, что запомненные страйки больше не годятся."""
+    pts = _buf.get((who, asset)) or ()
+    _hist_ts[asset] = [t for t, _v in pts]
+    _hist_val[asset] = [v for _t, v in pts]
+    _last_rx[asset] = _buf_rx.get((who, asset), 0.0)
+    _source[asset] = CL if who == CL else (_ex_name.get(asset) or EX)
+    for slug in [k for k in _strikes if k.startswith(asset + "-")]:
+        _strikes.pop(slug, None)
+    for fn in _rebuild_listeners:
+        try:
+            fn(asset)
+        except Exception as exc:  # noqa: BLE001 — слушатель не должен ронять поток
+            log.warning("Пересчёт страйков %s: %s", asset, exc)
+
+
+def _switch(asset: str, who: str) -> None:
+    was = _active.get(asset)
+    _active[asset] = who
+    _rebuild(asset, who)
+    if was is not None and was != who:
+        log.warning("Цена %s: %s → %s", asset.upper(), was, who)
+
+
+def _feed(who: str, asset: str, ts: float, val: float, rx: float) -> None:
+    """Точка источника who: в его буфер и, если историю монеты ведёт он, — в историю."""
+    asset = asset.lower()
+    key = (who, asset)
+    buf = _buf.setdefault(key, deque(maxlen=HISTORY_SEC + 120))
+    if buf and ts <= buf[-1][0]:                     # снапшот поверх живых точек, повтор — вставляем по времени
+        have = dict(buf)
+        have[ts] = val
+        buf.clear()
+        buf.extend(sorted(have.items()))
+    else:
+        buf.append((ts, val))
+    _buf_rx[key] = rx
+    m = mode()
+    if m != "auto" and m != who:
+        return
+    cur = _active.get(asset)
+    if cur == who:
+        add_point(asset, ts, val, CL if who == CL else (_ex_name.get(asset) or EX), rx)
+    elif cur is None or m == who:
+        _switch(asset, who)
+    elif who == EX:                                  # ведёт Chainlink — биржи только если он замолчал
+        if rx - _buf_rx.get((CL, asset), 0.0) > CL_SILENT_SEC:
+            _switch(asset, EX)
+    elif _span(buf) >= CL_READY_SEC:                 # ведут биржи, Chainlink вернулся и накопил историю
+        _switch(asset, CL)
+
+
+def feed_exch(asset: str, ts: float, val: float, name: str, rx: float) -> None:
+    """Точка цены бирж (уже в масштабе Chainlink) — от src/exch_feed.py."""
+    _ex_name[asset.lower()] = name
+    _feed(EX, asset, ts, val, rx)
+
+
+def replace_exch(asset: str, points: list, name: str) -> None:
+    """Биржи пересчитали масштаб: их история целиком — новая."""
+    asset = asset.lower()
+    _ex_name[asset] = name
+    _buf[(EX, asset)] = deque(points, maxlen=HISTORY_SEC + 120)
+    if _active.get(asset) == EX:
+        _rebuild(asset, EX)
+
+
+def set_distrust(asset: str, why: str) -> None:
+    _distrust[asset.lower()] = why or ""
+
+
+def distrust(asset: str) -> str:
+    """Почему по цене монеты сейчас нельзя входить ("" — можно). Только когда её дают биржи."""
+    a = asset.lower()
+    return _distrust.get(a, "") if _active.get(a) == EX else ""
+
+
+def set_exch_gap(asset: str, pct: float) -> None:
+    _ex_gap[asset.lower()] = float(pct)
+
+
+def min_gap(asset: str) -> float:
+    """Минимальный отрыв прогноза от страйка (%), при котором сторона по цене бирж надёжна. Chainlink — 0."""
+    a = asset.lower()
+    return _ex_gap.get(a, 0.03) if _active.get(a) == EX else 0.0
+
+
 def _store(points, transport: Transport) -> int:
     rx = _now()
+    n = 0
     for asset, ts, val, src in points:
-        add_point(asset, ts, val, src, rx=rx)
+        if transport.name == "polybolt" and src and src != CL:
+            continue                                 # сервер подставил другого поставщика — не выдаём за Chainlink
+        _feed(CL, asset, ts, val, rx)
         transport.symbols.add(asset)
+        n += 1
         for fn in _listeners:
             try:
                 fn(asset, ts, val, rx)
             except Exception as exc:  # noqa: BLE001 — слушатель не должен ронять поток
                 log.debug("Слушатель Chainlink упал: %s", exc)
-    if points:
+    if n:
         transport.last_data = rx
-        transport.points += len(points)
-    return len(points)
+        transport.points += n
+    return n
 
 
 # --- чтение ---
@@ -321,6 +461,86 @@ def strike_for(slug: str, asset: str, start_ts: float) -> float | None:
             _strikes.clear()
         _strikes[slug] = v
     return v
+
+
+TWAP_SEC = 60.0             # Polymarket: страйк = средняя за 60 с до старта, итог = средняя за последние 60 с окна
+TWAP_MAX_GAP_SEC = 10.0     # дыра в точках дольше — среднюю не считаем (не гадаем)
+# v3.3.13: на деле в среднюю входят 60 посекундных точек Chainlink с отметками от −62 до −3 с до границы окна, то есть
+# она кончается на ~2.5 с раньше самой границы. Сверка с официальными страйками Gamma, 10–21.12, 3266 окон × 7 монет:
+# сдвиг 2.3 с у всех монет, без него ошибка страйка 0.003–0.004%, с ним 0.0008%; по записи BTC простая средняя 60 точек
+# совпала с официальной до 0.000001% в 24 окнах из 33. До v3.3.12 бот считал среднюю ровно до границы.
+TWAP_SHIFT_SEC = 2.5
+
+
+def points(asset: str, a: float, b: float) -> tuple[list, list]:
+    """Точки оракула (время, цена) на [a, b] — копии."""
+    key = asset.lower()
+    tss = _hist_ts.get(key)
+    if not tss:
+        return [], []
+    i, j = bisect.bisect_left(tss, a), bisect.bisect_right(tss, b)
+    return list(tss[i:j]), list(_hist_val[key][i:j])
+
+
+def twap(asset: str, a: float, b: float, max_gap: float = TWAP_MAX_GAP_SEC) -> float | None:
+    """Средняя по времени цена на [a, b]: между точками оракула — линейно; если первая точка позже a (последняя раньше
+    b) не больше чем на max_gap — её цена продлевается до края. Так (boundary_avg) Polymarket считает страйк и итог окон
+    5m/15m. Нет точек, дыра дольше max_gap или b ≤ a — None."""
+    key = asset.lower()
+    return twap_points(_hist_ts.get(key) or [], _hist_val.get(key) or [], a, b, max_gap)
+
+
+def boundary_avg(asset: str, boundary: float) -> float | None:
+    """Официальная средняя Polymarket к границе окна: страйк окна, которое там начинается, и итог того, что там
+    кончается."""
+    b = boundary - TWAP_SHIFT_SEC
+    return twap(asset, b - TWAP_SEC, b)
+
+
+def projection(asset: str, end: float, now: float, price: float) -> tuple[float, float, float | None] | None:
+    """Прогноз официальной итоговой средней окна с концом end: (прогноз, набранная доля средней, набранная часть или
+    None). Недобранный остаток — по цене price. None — в набранной части дыра."""
+    b = end - TWAP_SHIFT_SEC
+    a = b - TWAP_SEC
+    if now <= a:
+        return price, 0.0, None
+    part = twap(asset, a, min(now, b))
+    if part is None:
+        return None
+    frac = min(1.0, (now - a) / TWAP_SEC)
+    return frac * part + (1 - frac) * price, frac, part
+
+
+def twap_points(tss: list, vals: list, a: float, b: float, max_gap: float = TWAP_MAX_GAP_SEC) -> float | None:
+    """То же по спискам точек (время по возрастанию, цена)."""
+    if b <= a or not tss:
+        return None
+    lo = max(bisect.bisect_left(tss, a) - 1, 0)
+    hi = min(bisect.bisect_right(tss, b) + 1, len(tss))
+    T, V = tss[lo:hi], vals[lo:hi]
+    if not T or T[0] > a + max_gap or T[-1] < b - max_gap:
+        return None
+    for k in range(1, len(T)):
+        if T[k] > a and T[k - 1] < b and T[k] - T[k - 1] > max_gap:
+            return None
+
+    def val(t: float) -> float:
+        if t <= T[0]:
+            return V[0]
+        if t >= T[-1]:
+            return V[-1]
+        i = bisect.bisect_right(T, t)
+        t0, t1 = T[i - 1], T[i]
+        return V[i - 1] + (V[i] - V[i - 1]) * (t - t0) / (t1 - t0) if t1 > t0 else V[i]
+
+    knots = [a] + [t for t in T if a < t < b] + [b]
+    area = 0.0
+    prev_t, prev_v = knots[0], val(knots[0])
+    for t in knots[1:]:
+        v = val(t)
+        area += (prev_v + v) / 2.0 * (t - prev_t)
+        prev_t, prev_v = t, v
+    return area / (b - a)
 
 
 def source_of(asset: str) -> str | None:
@@ -448,6 +668,15 @@ async def _stall_watchdog(ws, t: Transport, stall_sec: float) -> None:
             return
 
 
+def rtds_closed(msg) -> bool:
+    """Ответ старого RTDS с 21.12.2026: {"body": {"message": "Price topics moved to PolyBolt …"}, "statusCode": 400}."""
+    if not isinstance(msg, dict) or not msg.get("statusCode"):
+        return False
+    body = msg.get("body")
+    text = str(body.get("message") if isinstance(body, dict) else body or "")
+    return "moved to polybolt" in text.lower()
+
+
 async def _rtds_pinger(ws) -> None:
     while True:
         await asyncio.sleep(RTDS_PING_SEC)
@@ -480,6 +709,10 @@ async def run_rtds() -> None:
                             msg = json.loads(raw)
                         except (TypeError, ValueError):
                             continue
+                        if rtds_closed(msg):
+                            t.disabled = "Polymarket отключил эту ленту"
+                            log.warning("Chainlink: старый RTDS больше не отдаёт цены — %s", str(raw)[:200])
+                            return
                         _store(parse_rtds(msg), t)
                 finally:
                     for task in tasks:
@@ -506,9 +739,35 @@ async def _polybolt_pinger(ws) -> None:
         await ws.send(json.dumps({"op": "ping"}))
 
 
+def chainlink_key() -> str:
+    """Личный ключ Chainlink (поле «Username» в Data Streams) из CHAINLINK_API_KEY или ""."""
+    return str(getattr(settings, "CHAINLINK_API_KEY", "") or "").strip()
+
+
+# Отказы PolyBolt по цене Chainlink: соединение остаётся открытым, цен по этой подписке не будет
+KEY_ERRORS = {
+    "chainlink_key_required": "ключ Chainlink не принят (4010) — проверь CHAINLINK_API_KEY",
+    "chainlink_not_entitled": "у ключа Chainlink нет доступа к этим ценам (4012) — нужна подписка в Chainlink",
+    "provider_required": "PolyBolt требует указать поставщика цены (4011)",
+}
+
+
+class KeyRefused(Exception):
+    """PolyBolt не отдаёт цену Chainlink по этому ключу ни по одной монете."""
+
+
+def auth_frame(creds: dict) -> dict:
+    return {"op": "auth", "rid": "auth-1", "auth": creds, "chainlink_api_key": chainlink_key()}
+
+
+def sub_frame(i: int, asset: str) -> dict:
+    return {"op": "subscribe", "rid": f"sub-{i}",
+            "subscriptions": [{"channel": "price.crypto", "filter": {"symbol": f"{asset}usd", "provider": CL}}]}
+
+
 async def _polybolt_session(ws, t: Transport, creds: dict, assets) -> None:
-    """Авторизация, подписка, чтение. Исключение AuthError — ключи не подошли."""
-    await ws.send(json.dumps({"op": "auth", "rid": "auth-1", "auth": creds}))
+    """Авторизация, подписка, чтение. Исключение AuthError — ключи CLOB не подошли, KeyRefused — ключ Chainlink."""
+    await ws.send(json.dumps(auth_frame(creds)))
     deadline = _now() + AUTH_TIMEOUT_SEC
     authed = False
     while _now() < deadline and not authed:
@@ -524,14 +783,14 @@ async def _polybolt_session(ws, t: Transport, creds: dict, assets) -> None:
         if op in ("authed", "auth_ok", "authenticated") or (op == "auth" and msg.get("ok")):
             authed = True
         elif op == "error" or (isinstance(msg, dict) and msg.get("error")):
-            raise AuthError(str(msg.get("error") or msg.get("message") or msg)[:200])
+            raise AuthError(str(msg.get("code") or msg.get("error") or msg.get("message") or msg)[:200])
     if not authed:
         log.warning("PolyBolt: нет ответа на авторизацию за %d с — подписываюсь всё равно", AUTH_TIMEOUT_SEC)
     # По одной подписке на кадр: неизвестный серверу символ (например, у монеты
     # нет цены Chainlink) не сломает подписку на остальные
     for i, a in enumerate(assets, 1):
-        await ws.send(json.dumps({"op": "subscribe", "rid": f"sub-{i}",
-                                  "subscriptions": [{"channel": "price.crypto", "filter": {"symbol": f"{a}usd"}}]}))
+        await ws.send(json.dumps(sub_frame(i, a)))
+    refused: set = set()
     t.connected = True
     t.last_data = _now()
     log.info("Chainlink: PolyBolt подключён (%s)", ", ".join(a.upper() for a in assets))
@@ -544,8 +803,13 @@ async def _polybolt_session(ws, t: Transport, creds: dict, assets) -> None:
             except (TypeError, ValueError):
                 continue
             if isinstance(msg, dict) and str(msg.get("op") or "").lower() == "error":
-                t.last_error = str(msg.get("error") or msg.get("message") or msg)[:200]
-                log.warning("PolyBolt: ошибка %s", t.last_error)
+                code = str(msg.get("code") or msg.get("error") or msg.get("message") or msg)[:200]
+                t.last_error = KEY_ERRORS.get(code, code)
+                log.warning("PolyBolt: ошибка %s (%s)", code, msg.get("rid"))
+                if code in KEY_ERRORS:
+                    refused.add(str(msg.get("rid")))
+                    if len(refused) >= len(assets) and not t.symbols:
+                        raise KeyRefused(t.last_error)
                 continue
             _store(parse_polybolt(msg), t)
     finally:
@@ -582,8 +846,13 @@ def _wait_for_close(code, t: Transport):
 
 async def run_polybolt() -> None:
     t = _transports["polybolt"]
-    if not settings.CHAINLINK_USE_POLYBOLT:
+    if not settings.CHAINLINK_USE_POLYBOLT or mode() == EX:
         t.disabled = "выкл"
+        return
+    if not chainlink_key():
+        t.disabled = "нет ключа Chainlink (CHAINLINK_API_KEY)"
+        log.info("Chainlink: PolyBolt не запущен — с 30.11 цену Chainlink отдают только с личным ключом "
+                 "(CHAINLINK_API_KEY); цену дают биржи")
         return
     creds, how = await find_creds()
     while creds is None:
@@ -611,6 +880,10 @@ async def run_polybolt() -> None:
             t.last_error = f"авторизация: {exc}"
             log.warning("Chainlink: PolyBolt — %s", t.last_error)
             wait = AUTH_FAIL_RETRY_SEC
+        except KeyRefused as exc:
+            t.last_error = str(exc)
+            log.warning("Chainlink: PolyBolt — %s; повтор через %d мин", t.last_error, AUTH_FAIL_RETRY_SEC // 60)
+            wait = AUTH_FAIL_RETRY_SEC
         except Exception as exc:  # noqa: BLE001
             t.last_error = _err(exc)
             log.warning("Chainlink: PolyBolt оборвался (%s)", t.last_error)
@@ -632,7 +905,98 @@ async def run_polybolt() -> None:
 
 
 async def run_forever() -> None:
-    await asyncio.gather(run_polybolt(), run_rtds())
+    from src import exch_feed
+    await asyncio.gather(run_polybolt(), run_rtds(), exch_feed.run_forever())
+
+
+# --- для экранов ---
+
+_started = time.time()
+LOADING_SEC = 90.0             # столько после запуска «цены ещё нет» — это загрузка, а не поломка
+NO_PRICE_EFFECT = "ставок не будет"     # что значит «нет цены» для этого бота (бот может задать своё)
+
+
+def _transport_state(t: Transport, now: float, stale: float = 30.0) -> str:
+    if t.disabled:
+        return f"⏸ {t.disabled}"
+    if t.connected and now - t.last_data < stale and (t.symbols or not t.last_error):
+        return "✅"
+    return "❌" + (f" {t.last_error[:120]}" if t.last_error else " нет связи")
+
+
+def fresh_assets(now: float | None = None) -> list[str]:
+    now = _now() if now is None else now
+    out = []
+    for a in settings.ASSETS:
+        price, age = latest(a, now)
+        if price is not None and age is not None and age <= settings.CHAINLINK_MAX_AGE_SEC:
+            out.append(a)
+    return out
+
+
+def price_ok(now: float | None = None) -> bool:
+    return bool(fresh_assets(now))
+
+
+def price_line(now: float | None = None) -> str:
+    """Одна строка для главного экрана: откуда цена и насколько она точна."""
+    from src import exch_feed
+    now = _now() if now is None else now
+    fresh = fresh_assets(now)
+    if not fresh:
+        if not _hist_val and now - _started < LOADING_SEC:
+            return "💲 Цена: загружается (до минуты после запуска)…"
+        return (f"⚠️ Нет свежей цены — {NO_PRICE_EFFECT}. Chainlink: {_transport_state(_transports['polybolt'], now)}; "
+                f"биржи: {exch_feed.state_text(now)}")
+    ex = [a for a in fresh if on_exch(a)]
+    if not ex:
+        return "💲 Цена: Chainlink ✅"
+    main = [a for a in ex if a in ("btc", "eth")] or ex[:2]
+    names = _ex_name.get(main[0]) or EX
+    bad = [a.upper() for a in ex if distrust(a)]
+    acc = exch_feed.accuracy_text(main)
+    if len(ex) < len(fresh):                             # ключ Chainlink есть, но не на все монеты
+        return (f"💲 Цена: Chainlink ✅, а {', '.join(a.upper() for a in ex)} — {names}"
+                + (f" (сверка: {acc})" if acc else "") + (f"; не верю пока {', '.join(bad)} ⚠️" if bad else ""))
+    head = f"💲 Цена: {names} в шкале Chainlink "
+    if len(bad) == len(ex):
+        return head + "⏳ " + distrust(ex[0])
+    return (head + "✅" + (f", кроме {', '.join(bad)} ⚠️" if bad else "")
+            + (f" · сверка со страйком Polymarket: {acc}" if acc else " · сверки со страйком Polymarket ещё не было"))
+
+
+def price_lines(now: float | None = None) -> list[str]:
+    """Подробно — для ⚙️ Общие / 📊: источник, состояние потоков, цена и точность по каждой монете."""
+    from src import exch_feed
+    now = _now() if now is None else now
+    cl = _transport_state(_transports["polybolt"], now)
+    if not chainlink_key() and fresh_assets(now):
+        cl += " — не обязателен, цену дают биржи"
+    out = [price_line(now), f"  Chainlink: {cl}"]
+    if mode() != CL:
+        out.append(f"  Биржи: {exch_feed.state_text(now)}")
+    parts = []
+    for a in settings.ASSETS:
+        price, age = latest(a, now)
+        if price is None:
+            parts.append(f"{a.upper()} —")
+            continue
+        old = "" if age is not None and age <= settings.CHAINLINK_MAX_AGE_SEC else f" ⚠️ {age:.0f} с назад"
+        acc = exch_feed.accuracy_text([a], names=False) if on_exch(a) else ""
+        parts.append(f"{a.upper()} {price:.6g}{old}" + (f" ({acc})" if acc else ""))
+    out.append("  " + " · ".join(parts))
+    for a in settings.ASSETS:
+        why = distrust(a)
+        if why:
+            out.append(f"  ⚠️ {a.upper()}: {why}")
+    return out
+
+
+def gap_note(coins) -> str:
+    """Для экранов 🔒/🛡: цену дают биржи — какой зазор нужен ("" — цена Chainlink)."""
+    parts = [f"{a.upper()} {min_gap(a):g}%" for a in coins if min_gap(a) > 0]
+    return ("💲 Цена бирж вместо Chainlink — вхожу только при зазоре от " + ", ".join(parts)
+            + " (ближе к страйку сторону по биржам не различить)") if parts else ""
 
 
 def creds_masked(creds: dict | None) -> str:

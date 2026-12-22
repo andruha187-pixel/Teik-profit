@@ -458,6 +458,14 @@ def _flush(w: Win) -> None:
     storage.w15_upsert(w.asset, w.start, slug=w.slug, path=json.dumps(w.path, separators=(",", ":")))
 
 
+def on_price_rebuild(asset: str) -> None:
+    w = _cur.get(asset)
+    lb.rescale(w, lambda s: storage.w15_upsert(asset, w.start, strike=s))
+
+
+chainlink_feed.add_rebuild_listener(on_price_rebuild)
+
+
 def _sample(w: Win, now: float) -> None:
     """Страйк и точка пути — тот же формат, что у 5m (11 полей)."""
     t_left = w.end - now
@@ -520,7 +528,7 @@ def resolve_pending(now: float | None = None) -> int:
         if cl_end is None and now < w.end + lb.EARLY_WAIT_SEC:
             continue
         _pending.remove(w)
-        if not w.early_set and w.strike and cl_end:
+        if not w.early_set and w.strike and cl_end and not lb.near_tie(w.asset, w.strike, cl_end):
             w.early_set = True
             storage.w15_upsert(w.asset, w.start, early_outcome="UP" if cl_end >= w.strike else "DOWN",
                                cl_end=lb._num(cl_end))
@@ -618,7 +626,9 @@ def evaluate(w: Win, now: float) -> tuple[bool, dict]:
     if w.strike is None:
         return False, {"why": "нет страйка (бот не застал начало окна)"}
     if price is None or age is None or age > settings.CHAINLINK_MAX_AGE_SEC:
-        return False, {"why": "нет свежей цены Chainlink"}
+        return False, {"why": "нет свежей цены"}
+    if chainlink_feed.distrust(w.asset):
+        return False, {"why": chainlink_feed.distrust(w.asset)}
     if price == w.strike:
         return False, {"why": "цена на страйке"}
     side = "UP" if price > w.strike else "DOWN"

@@ -61,7 +61,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 
 from config import settings
-from src import atr_feed, book_stream, chainlink_feed, market_discovery, runtime_state, storage
+from src import atr_feed, book_stream, chainlink_feed, exch_feed, market_discovery, runtime_state, storage
 
 log = logging.getLogger("late_bot")
 
@@ -832,6 +832,42 @@ def _flush(w: Win) -> None:
     storage.window_upsert(w.asset, w.start, slug=w.slug, path=json.dumps(w.path, separators=(",", ":")))
 
 
+def rescale(w, save) -> None:
+    """Историю цен монеты переписали (Chainlink ↔ биржи или новый масштаб бирж): страйк окна — из новой, а записанный путь
+    переводим в тот же масштаб, чтобы отрыв от страйка был в одних единицах. Окно, начавшееся раньше последнего
+    официального страйка (15m), уже в масштабе Chainlink — его не трогаем. save(strike) — записать страйк в базу."""
+    if w is None or w.strike is None or exch_feed.keeps_strike(w.asset, w.start):
+        return
+    s = chainlink_feed.price_after(w.asset, w.start)
+    if s is None:
+        s = chainlink_feed.price_at(w.asset, w.start)
+    if s is None:                       # начала окна в новой истории нет
+        if not exch_feed.anchored(w.asset):
+            w.strike = None             # и прежний страйк не в единицах Chainlink — в это окно не ставим
+        return
+    k = s / w.strike
+    if k == 1.0:
+        return
+    w.strike = s
+    for row in w.path:
+        if len(row) > 3 and row[3] is not None:
+            row[3] = _num(row[3] * k)
+    save(_num(s))
+
+
+def on_price_rebuild(asset: str) -> None:
+    w = _cur.get(asset)
+    rescale(w, lambda s: storage.window_upsert(asset, w.start, strike=s))
+
+
+chainlink_feed.add_rebuild_listener(on_price_rebuild)
+
+
+def near_tie(asset: str, strike: float, end: float) -> bool:
+    """Цену дают биржи, а итог почти на страйке: сторону не угадываем, ждём официальный исход."""
+    return abs(end - strike) / strike * 100 < chainlink_feed.min_gap(asset)
+
+
 def _sample(w: Win, now: float) -> None:
     """Точка пути каждые REC_STEP_SEC с. Поля [0..4] неизменны (совместимость со старыми
     записями и выгрузками): [секунд до конца, ask UP, ask DOWN, цена Chainlink, ATR].
@@ -888,7 +924,7 @@ def resolve_pending(now: float | None = None) -> int:
         if cl_end is None and now < w.end + EARLY_WAIT_SEC:
             continue
         _pending.remove(w)
-        if not w.early_set and w.strike and cl_end:
+        if not w.early_set and w.strike and cl_end and not near_tie(w.asset, w.strike, cl_end):
             w.early_set = True
             storage.window_upsert(w.asset, w.start, early_outcome="UP" if cl_end >= w.strike else "DOWN",
                                   cl_end=_num(cl_end))
@@ -982,7 +1018,9 @@ def evaluate(w: Win, now: float) -> tuple[bool, dict]:
     if w.strike is None:
         return False, {"why": "нет страйка (бот не застал начало окна)"}
     if price is None or age is None or age > settings.CHAINLINK_MAX_AGE_SEC:
-        return False, {"why": "нет свежей цены Chainlink"}
+        return False, {"why": "нет свежей цены"}
+    if chainlink_feed.distrust(w.asset):
+        return False, {"why": chainlink_feed.distrust(w.asset)}
     if price == w.strike:
         return False, {"why": "цена на страйке"}
     side = "UP" if price > w.strike else "DOWN"
@@ -1857,15 +1895,13 @@ def recorder_line() -> str:
 
 
 def feed_warnings(now: float | None = None) -> list[str]:
-    """Чего не хватает для ставок по включённым монетам: свежей цены Chainlink, ATR."""
+    """Откуда идёт цена и насколько она точна (нет — почему, тогда ставок не будет) и чего ещё не хватает по включённым
+    монетам: ATR."""
     now = time.time() if now is None else now
     coins = trade_assets()
     if not enabled() or not coins:
         return []
-    out = []
-    if not any((lambda p: p[0] is not None and p[1] is not None and p[1] <= settings.CHAINLINK_MAX_AGE_SEC)(
-            chainlink_feed.latest(a, now)) for a in coins):
-        out.append("⚠️ Нет свежей цены Chainlink — ставок не будет (📊 — что с потоком цен).")
+    out = [chainlink_feed.price_line(now)]
     if any(min_atr(a, s) > 0 for a in coins for s in ("UP", "DOWN")) \
             and not any(atr_feed.get(a, now) is not None for a in coins):
         out.append("⚠️ Нет ATR с Binance — при условии по ATR ставок не будет (📊 — ошибка Binance).")
@@ -1873,25 +1909,8 @@ def feed_warnings(now: float | None = None) -> list[str]:
 
 
 def chainlink_line(now: float | None = None) -> str:
-    """Откуда идёт цена Chainlink и по каким монетам она свежая (без неё ставок нет)."""
-    now = time.time() if now is None else now
-    tr = chainlink_feed.transports()
-
-    def state(t) -> str:
-        if t is None:
-            return "—"
-        if t.disabled:
-            return f"⏸ ({t.disabled})"
-        if t.connected and now - t.last_data < 30:
-            return "✅"
-        return "❌" + (f" ({t.last_error[:80]})" if t.last_error else "")
-    fresh = []
-    for a in settings.ASSETS:
-        price, age = chainlink_feed.latest(a, now)
-        if price is not None and age is not None and age <= settings.CHAINLINK_MAX_AGE_SEC:
-            fresh.append(a.upper())
-    return (f"📡 Chainlink: PolyBolt {state(tr.get('polybolt'))}, RTDS {state(tr.get('rtds'))}; "
-            f"свежая цена: {', '.join(fresh) if fresh else 'ни по одной монете — ставок не будет'}")
+    """Подробно: источник цены, состояние потоков, цена и точность по каждой монете."""
+    return "\n".join(chainlink_feed.price_lines(now))
 
 
 def stats_text() -> str:

@@ -9,9 +9,7 @@ from __future__ import annotations
 import json
 from datetime import datetime
 
-import httpx
-
-from config import settings
+from src import gamma
 
 
 def _expected_slug(asset: str, label: str, start_ts: int) -> str:
@@ -19,15 +17,8 @@ def _expected_slug(asset: str, label: str, start_ts: int) -> str:
 
 
 async def _fetch_event_by_slug(slug: str) -> dict | None:
-    url = f"{settings.GAMMA_HOST}/events"
-    params = {"slug": slug}
-    async with httpx.AsyncClient(timeout=10) as client:
-        resp = await client.get(url, params=params)
-        resp.raise_for_status()
-        data = resp.json()
-    if not data:
-        return None
-    return data[0] if isinstance(data, list) else data
+    evs = await gamma.events([slug])
+    return evs[0] if evs else None
 
 
 def _parse_timestamp(value) -> int | None:
