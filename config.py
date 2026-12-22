@@ -149,9 +149,17 @@ class Settings:
 
     # --- Цена Chainlink (по ней Polymarket решает исход): страйк и текущая цена ---
     CHAINLINK_MAX_AGE_SEC: float = _get_float("CHAINLINK_MAX_AGE_SEC", 5.0)
+    # 21.12.2026 в 16:58:50 UTC Polymarket выключил старую открытую ленту цен (RTDS); в новой (PolyBolt) цена Chainlink —
+    # только с личным ключом Chainlink. Нет ключа — цену дают биржи (Binance + Coinbase) в масштабе Chainlink со сверкой по
+    # официальному страйку каждого окна (src/exch_feed.py).
+    # PRICE_SOURCE: auto — Chainlink, если есть ключ и поток жив, иначе биржи; chainlink / exch — только этот источник.
+    PRICE_SOURCE: str = os.getenv("PRICE_SOURCE", "auto")
+    CHAINLINK_API_KEY: str = os.getenv("CHAINLINK_API_KEY", "")            # поле «Username» ключа Chainlink Data Streams
+    EXCH_DELAY_SEC: float = _get_float("EXCH_DELAY_SEC", 1.6)             # цену бирж показываем с такой же задержкой, с
+    # какой приходил Chainlink (правила подбирались на ней)
     CHAINLINK_USE_POLYBOLT: bool = _get_bool("CHAINLINK_USE_POLYBOLT", True)
     CHAINLINK_POLYBOLT_URL: str = os.getenv("CHAINLINK_POLYBOLT_URL", "wss://ws-live-v2.polymarket.com/ws")
-    CHAINLINK_USE_RTDS: bool = _get_bool("CHAINLINK_USE_RTDS", True)
+    CHAINLINK_USE_RTDS: bool = _get_bool("CHAINLINK_USE_RTDS", False)     # лента отключена Polymarket — не ходим
     CHAINLINK_RTDS_URL: str = os.getenv("CHAINLINK_RTDS_URL", "wss://ws-live-data.polymarket.com")
     POLY_API_KEY: str = os.getenv("POLY_API_KEY", "")
     POLY_API_SECRET: str = os.getenv("POLY_API_SECRET", "")
